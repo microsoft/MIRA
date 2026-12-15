@@ -116,7 +116,7 @@ import torch
 from MIRA.models.modeling_mira import MIRAForPrediction
 from MIRA.models.mira_inference import mira_predict_autoregressive_norm
 
-ckpt_path = "<HF_REPO_OR_LOCAL_CHECKPOINT>"  # e.g., MIRA-1215
+ckpt_path = "MIRA-Mode/MIRA-1215"  # Hugging Face repo ID or local checkpoint path
 model = MIRAForPrediction.from_pretrained(ckpt_path, torch_dtype=torch.bfloat16).cuda().eval()
 
 C, P = 512, 96  # context length, forecast horizon
