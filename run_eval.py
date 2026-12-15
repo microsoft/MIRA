@@ -1,10 +1,6 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-"""
-Part of code from time_moe.run_eval
-https://github.com/Time-MoE/Time-MoE
-"""
 
 import json
 import os
@@ -18,7 +14,7 @@ from tqdm import tqdm
 
 from transformers import AutoModelForCausalLM
 
-from mira.datasets.benchmark_dataset import BenchmarkEvalDataset, GeneralEvalDataset
+from MIRA.datasets.benchmark_dataset import BenchmarkEvalDataset, GeneralEvalDataset
 
 
 def setup_nccl(rank, world_size, master_addr='127.0.0.1', master_port=9899):
@@ -33,7 +29,6 @@ def count_num_tensor_elements(tensor):
     return n
 
 
-# ------------------ Metrics ------------------
 class SumEvalMetric:
     def __init__(self, name, init_val: float = 0.0):
         self.name = name
@@ -59,18 +54,16 @@ class MAEMetric(SumEvalMetric):
 class MIRA:
     def __init__(self, model_path, device, context_length, prediction_length, **kwargs):
         try:
-            from mira.models.modeling_mira import TimeMoeForPrediction
-            model = TimeMoeForPrediction.from_pretrained(
+            from MIRA.models.modeling_mira import MIRAForPrediction
+            model = MIRAForPrediction.from_pretrained(
                 model_path,
                 device_map=device,
-                # attn_implementation='flash_attention_2',
                 torch_dtype='auto',
             )
-        except:
+        except Exception:
             model = AutoModelForCausalLM.from_pretrained(
                 model_path,
                 device_map=device,
-                # attn_implementation='flash_attention_2',
                 torch_dtype='auto',
                 trust_remote_code=True,
             )
@@ -87,9 +80,23 @@ class MIRA:
         device = self.device
         prediction_length = self.prediction_length
 
+        inputs = batch['inputs'].to(device).to(model.dtype)
+        gen_kwargs = {"max_new_tokens": prediction_length}
+        if 'time_values' in batch and batch['time_values'] is not None:
+            gen_kwargs["time_values"] = batch['time_values'].to(device=device, dtype=torch.float32)
+        else:
+            batch_size, ctx_len = inputs.shape[0], inputs.shape[1]
+            gen_kwargs["time_values"] = (
+                torch.arange(ctx_len, dtype=torch.float32, device=device)
+                .unsqueeze(0)
+                .expand(batch_size, -1)
+            )
+        if 'future_time_values' in batch and batch['future_time_values'] is not None:
+            gen_kwargs["future_time_values"] = batch['future_time_values'].to(device=device, dtype=torch.float32)
+
         outputs = model.generate(
-            inputs=batch['inputs'].to(device).to(model.dtype),
-            max_new_tokens=prediction_length,
+            inputs=inputs,
+            **gen_kwargs,
         )
         preds = outputs[:, -prediction_length:]
         labels = batch['labels'].to(device)
@@ -121,7 +128,6 @@ def evaluate(args):
         device = 'cpu'
         is_dist = False
 
-    # evaluation
     metric_list = [
         MSEMetric(name='mse'),
         MAEMetric(name='mae'),

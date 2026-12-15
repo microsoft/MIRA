@@ -36,7 +36,7 @@ pip install -r requirements.txt
 pip install torchdiffeq
 ```
 
-**Note: MIRA requires `torchdiffeq` for ODE.**
+**Note: MIRA includes built-in PyTorch `rk4`/`heun` ODE solvers (`--ode_solver_method rk4`); `torchdiffeq` is only required for adaptive solvers such as `dopri5`.**
 
 ---
 ## Data Preparation
@@ -49,7 +49,9 @@ Each line represents one sample and must contain at least `sequence` and
 ``` json
 {"sequence": [1.0, 1.2, 0.8, ...], "time": [0.12, 0.22, 0.41, ...], "mask": [1,1,1,...]}
 {"sequence": [5.1, 5.0, 5.3, ...], "time": [1, 2.1, 3.1, ...], "mask": [1,1,1,...]}
+{"sequence": [2.4, 2.6, 2.1, ...], "time": [0, 3600, 7200, ...], "start_ts": "2024-07-01 00:00:00"}
 ```
+`start_ts` (Unix seconds or ISO-8601 string) is optional; when provided alongside elapsed seconds in `time`, it activates the continuous calendar side-channel.
 ---
 ## Training
 
@@ -107,85 +109,67 @@ python main.py --help
 
 ## Inference
 
-Below is an exmaple how to doing inference. 
+Use `mira_predict_autoregressive_norm` for strictly causal zero-shot forecasting (both value and time normalization statistics are computed solely from the observed context `[:context_len]`, and predictions are automatically denormalized back to the original value scale).
 
-```bash
+```python
 import torch
-from MIRA.mira.models.modeling_mira import MIRAForPrediction
-from MIRA.mira.models.utils_time_normalization import normalize_time_for_ctrope
+from MIRA.models.modeling_mira import MIRAForPrediction
+from MIRA.models.mira_inference import mira_predict_autoregressive_norm
 
-seq  = torch.tensor([[...]], dtype=torch.float32)      
-time = torch.tensor([[...]], dtype=torch.float32)     
+ckpt_path = "<HF_REPO_OR_LOCAL_CHECKPOINT>"  # e.g., MIRA-1215
+model = MIRAForPrediction.from_pretrained(ckpt_path, torch_dtype=torch.bfloat16).cuda().eval()
 
-C = 12   # history length
-P = 6    # forecast horizon
-T = seq.shape[1]
+C, P = 512, 96  # context length, forecast horizon
+hist_vals = torch.randn(C)  # [C] or [B, C]
 
-attn = torch.ones_like(time)
-
-full_scaled_times, t_min, t_max = normalize_time_for_ctrope(
-    time_values=time,
-    attention_mask=attn,
-    seq_length=T,
-    alpha=1.0,
+# 1. Regular uniform series (omit `times` -> defaults to 0, 1, ..., C+P-1)
+preds = mira_predict_autoregressive_norm(
+    model,
+    values=hist_vals,
+    context_len=C,
+    pred_len=P,
+    ode_block_size=96,  # 48 or 96 recommended for horizon 96; 16 for short horizons
 )
 
-hist_times   = full_scaled_times[:, :C]
-future_times = full_scaled_times[:, C:C+P]
+# 2. Irregular continuous-time series (arbitrary context + future query timestamps)
+# `times` has shape [C + P] or [B, C + P]: times[:C] observed, times[C:C+P] future query points
+preds_irreg = mira_predict_autoregressive_norm(
+    model,
+    values=hist_vals,
+    times=all_times,
+    context_len=C,
+    pred_len=P,
+    ode_block_size=48,
+)
 
-mean = seq.mean(dim=1, keepdim=True)
-std  = seq.std(dim=1, keepdim=True) + 1e-6
-
-seq_norm  = (seq - mean) / std
-hist_vals = seq_norm[:, :C]
-
-ckpt_path = "/checkpoint"
-model = MIRAForPrediction.from_pretrained(ckpt_path).cuda()
-model.eval()
-
-device = next(model.parameters()).device
-hist_vals    = hist_vals.to(device)
-hist_times   = hist_times.to(device)
-future_times = future_times.to(device)
-
-cur_vals  = hist_vals.clone()
-cur_times = hist_times.clone()
-
-preds_norm = []
-
-for i in range(P):
-
-    # model input
-    inp_vals  = cur_vals.unsqueeze(-1)   # [1, L, 1]
-    inp_times = cur_times                # [1, L]
-
-    with torch.no_grad():
-        out = model(
-            input_ids=inp_vals,
-            time_values=inp_times,
-            next_target_time_values=None,  # no ODE for 1-step
-            return_dict=True,
-        )
-
-    next_norm = out.logits[:, -1, :]     # [1, 1]
-    preds_norm.append(next_norm.squeeze(0))
-
-    next_t = future_times[:, i:i+1]
-
-    cur_vals  = torch.cat([cur_vals, next_norm], dim=1)
-    cur_times = torch.cat([cur_times, next_t], dim=1)
-
-
-preds_norm = torch.stack(preds_norm, dim=1)   # [1, P]
-
-preds = preds_norm * std[:, :, :] + mean[:, :, :]
-preds = preds.squeeze(0)
-print(preds)
+# 3. Optional calendar / absolute timestamps (ISO-8601 date strings or start_ts + elapsed seconds)
+# Pass `raw_timestamps` (length C + P) OR `times` (elapsed seconds) + `start_ts`
+preds_cal = mira_predict_autoregressive_norm(
+    model,
+    values=hist_vals,
+    raw_timestamps=iso_timestamps,  # e.g., ["2024-07-01 00:00:00", "2024-07-01 01:00:00", ...]
+    context_len=C,
+    pred_len=P,
+    ode_block_size=48,
+)
 ```
-You can also refer to 
+
+### Time Input Handling
+
+| Input Format | How to Pass | Behavior |
+| :--- | :--- | :--- |
+| **Uniform grid (no timestamps)** | Omit `times` and `raw_timestamps` | Auto-generates `0, 1, ..., C+P-1`; calendar side-channel disabled (`has_calendar = 0`, exact zero). |
+| **Irregular relative timestamps** | `times` (`float32`, length `C + P`) | Causal `median_dt` normalization on `times[:C]`; calendar side-channel disabled (`has_calendar = 0`). |
+| **ISO-8601 date strings / `datetime`** | `raw_timestamps` (length `C + P`) | Parsed in `float64` UTC seconds to relative offsets + 12-dim continuous calendar features (`1h/12h/24h/7d/365.24d` sin/cos + `log1p(dt_sec)/12`). |
+| **Relative seconds + `start_ts`** | `times` (seconds) + `start_ts` (ISO or Unix) | Same continuous calendar features; equivalent to passing ISO strings. |
+| **Unix epoch (s / ms / ns)** | `raw_timestamps` (`float64` array `> 3e8`) | Auto-detects unit (`s`/`ms`/`ns`) and derives both relative offsets and calendar features. |
+
+> **Practical guidance:** For dense uniform series without missingness, omitting calendar timestamps (`has_calendar = 0`) is recommended; passing absolute timestamps is most beneficial under heavy irregular missingness or strongly calendar-aligned schedules. Use `ode_block_size=48` or `96` for long horizons (`512->96`) and `ode_block_size=16` for short horizons (`24->6` to `128->16`).
+
+You can also refer to:
 
 ```bash
-python model_eval.py 
+python model_eval.py
 ```
 
 ## Datasets

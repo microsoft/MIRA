@@ -2,19 +2,25 @@
 # -*- coding:utf-8 _*-
 
 import json
-import os 
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+import os
+import random
+import pickle
+import gzip
+import traceback
+from collections import Counter
+from MIRA.models.utils_time_normalization import parse_time_input_to_unix_and_rel
+
 import numpy as np
+import yaml
 from torch.utils.data import Dataset
 from sklearn.preprocessing import StandardScaler, MinMaxScaler
-from collections import Counter
-import pickle 
-import gzip
-import yaml 
-from mira.utils.log_util import logger
-from mira.datasets.ts_dataset import TimeSeriesDataset
-import traceback
-from sklearn.preprocessing import StandardScaler, MinMaxScaler
-import random
+
+from MIRA.utils.log_util import logger
+from MIRA.datasets.ts_dataset import TimeSeriesDataset
 
 def quantize_time(times, 
                   initial_resolution=1.0, 
@@ -22,28 +28,12 @@ def quantize_time(times,
                   shrink_factor=10, 
                   jitter_eps=1e-8, 
                   max_iterations=20):
-    """
-    Quantize time points while ensuring uniqueness by automatically adjusting resolution.
-    If maximum iterations reached, resolve duplicates manually.
-
-    Args:
-        times (array-like): Original timestamps.
-        initial_resolution (float): Starting quantization resolution.
-        min_resolution (float): Minimum resolution limit.
-        shrink_factor (int): Factor to shrink resolution per iteration.
-        jitter_eps (float): Minimum additive noise to enforce strictly increasing times.
-        max_iterations (int): Max shrink attempts.
-
-    Returns:
-        np.ndarray: Quantized timestamps in float32, guaranteed unique.
-    """
     times = np.array(times, dtype=np.float64)
     resolution = initial_resolution
 
     for it in range(max_iterations):
         quantized = np.round(times / resolution) * resolution
 
-        # Check if mapping is unique (more strict)
         counts = Counter(quantized)
         duplicates = [v for v, cnt in counts.items() if cnt > 1]
 
@@ -53,16 +43,14 @@ def quantize_time(times,
         
         resolution = max(resolution / shrink_factor, min_resolution)
 
-    # Fallback: Force uniqueness with dynamic jitter
     print(f"[Warning] Maximum iterations reached. Forcing uniqueness at resolution {resolution:.8f}.")
     quantized = np.round(times / resolution) * resolution
     unique_quantized = []
     last_value = None
     
-    # Dynamically compute effective jitter
     max_abs_time = np.max(np.abs(times)) if len(times) > 0 else 1.0
     current_eps = max(jitter_eps, np.finfo(np.float32).eps * max_abs_time)
-    current_eps = min(current_eps, max_abs_time * 1e-6)  # Prevent overflow
+    current_eps = min(current_eps, max_abs_time * 1e-6)
 
     for q in quantized:
         if last_value is not None and q <= last_value:
@@ -70,10 +58,8 @@ def quantize_time(times,
         unique_quantized.append(q)
         last_value = q
 
-    # Convert to float32 and perform second validation
     times_value = np.array(unique_quantized, dtype=np.float32)
     if len(np.unique(times_value)) < len(times_value):
-        # Handle rare duplicate cases
         _, indices = np.unique(times_value, return_index=True)
         duplicates = np.setdiff1d(np.arange(len(times_value)), indices)
         for idx in duplicates:
@@ -127,20 +113,15 @@ def load_pkl_obj(fn):
         return out_list
 
 class TimeAwareJSONLDataset(TimeSeriesDataset):
-    """
-    A time-aware dataset loader for JSONL-based time series.
-    Supports optional time normalization (standard/minmax/none),
-    automatic quantization, and sequence normalization.
-    """
 
     def __init__(
         self,
         data_path,
-        time_normalization="none",     
+        time_normalization="none",
         quantize_resolution=None,
         auto_quantize=False,
         sample_size=1000,
-        data_normalizer=MinMaxScaler(),
+        data_normalizer=None,
     ):
         if not os.path.exists(data_path) or not data_path.endswith(".jsonl"):
             raise ValueError(f"Invalid data path: {data_path}. Expecting a .jsonl file.")
@@ -154,18 +135,23 @@ class TimeAwareJSONLDataset(TimeSeriesDataset):
         self.time_normalization = time_normalization.lower() if isinstance(time_normalization, str) else None
         self.time_normalizer = None
 
-        # Fit normalizers
-        self._fit_data_normalizer()
+        if self.data_normalizer is not None:
+            self._fit_data_normalizer()
         self._fit_time_normalizer(sample_size)
 
         logger.info(f"Finished loading and preprocessing meta info for {data_path}.")
 
     def _read_jsonl(self, path):
+        if _orjson is not None:
+            with open(path, "rb") as f:
+                return [_orjson.loads(line) for line in f if line.strip()]
         with open(path, "r", encoding="utf-8") as f:
-            return [eval(line.strip()) for line in f.readlines()]
+            return [json.loads(line) for line in f if line.strip()]
 
     def _fit_data_normalizer(self):
         """Fit value normalizer (MinMaxScaler or StandardScaler) across all sequences."""
+        if self.data_normalizer is None:
+            return
         all_vals = []
         for item in self.data:
             seq = None
@@ -199,7 +185,7 @@ class TimeAwareJSONLDataset(TimeSeriesDataset):
         for i in indices:
             item = self.data[i]
             if isinstance(item, dict) and "time" in item:
-                time = np.asarray(item["time"], dtype=np.float64)
+                time, _ = parse_time_input_to_unix_and_rel(item["time"], start_ts=item.get("start_ts", item.get("start")))
                 mask = np.asarray(item.get("mask", np.ones_like(time)), dtype=int)
                 valid = time[mask == 1]
                 if len(valid) >= 2:
@@ -215,7 +201,6 @@ class TimeAwareJSONLDataset(TimeSeriesDataset):
 
         flat_times = np.concatenate(all_times)
 
-        # --- Fit time normalizer (optional) ---
         if self.time_normalization in ["standard", "std"]:
             self.time_normalizer = StandardScaler()
             self.time_normalizer.fit(flat_times.reshape(-1, 1))
@@ -228,7 +213,6 @@ class TimeAwareJSONLDataset(TimeSeriesDataset):
             self.time_normalizer = None
             logger.info("[TimeNorm] Time normalization disabled (using raw timestamps).")
 
-        # --- Infer quantization resolution ---
         if self.auto_quantize:
             if len(all_deltas) > 0:
                 median_delta = np.median(np.concatenate(all_deltas))
@@ -246,9 +230,17 @@ class TimeAwareJSONLDataset(TimeSeriesDataset):
         """Load a single time-series sample."""
         item = self.data[seq_idx]
 
+        start_ts_val = float("nan")
         if isinstance(item, dict):
             sequence = np.array(item["sequence"], dtype=np.float32)
-            time = np.array(item["time"], dtype=np.float64)
+            if "time" in item and item["time"] is not None:
+                time, unix_time = parse_time_input_to_unix_and_rel(
+                    item["time"], start_ts=item.get("start_ts", item.get("start"))
+                )
+                if unix_time is not None and len(unix_time) > 0 and np.isfinite(unix_time[0]):
+                    start_ts_val = float(unix_time[0]) - float(time[0])
+            else:
+                time = np.arange(len(sequence), dtype=np.float64)
             mask = np.array(item.get("mask", np.ones_like(sequence)), dtype=int)
         elif isinstance(item, (list, np.ndarray)):
             sequence = np.array(item, dtype=np.float32)
@@ -257,25 +249,20 @@ class TimeAwareJSONLDataset(TimeSeriesDataset):
         else:
             raise TypeError(f"Unsupported item type at index {seq_idx}: {type(item)}")
 
-        # --- Validate lengths ---
         if not (len(sequence) == len(time) == len(mask)):
             raise ValueError(f"[Dataset] Inconsistent lengths at index {seq_idx}")
 
-        # --- Quantization ---
         if self.quantize_resolution is not None:
             time = quantize_time(time, initial_resolution=self.quantize_resolution)
 
-        # --- Optional time normalization ---
         if self.time_normalizer is not None:
             time = self.time_normalizer.transform(time.reshape(-1, 1)).flatten()
 
-        # --- Sequence normalization ---
         if self.data_normalizer is not None:
             sequence = self.data_normalizer.transform(sequence.reshape(-1, 1)).reshape(-1)
 
-        # --- Ensure monotonic time ---
         if not np.all(np.diff(time[mask == 1]) >= 0):
-            sort_idx = np.argsort(time)
+            sort_idx = np.argsort(time, kind="mergesort")
             sequence, time, mask = sequence[sort_idx], time[sort_idx], mask[sort_idx]
             logger.warning(f"[TimeCheck] Non-monotonic time detected at idx {seq_idx}, sorted.")
 
@@ -283,6 +270,7 @@ class TimeAwareJSONLDataset(TimeSeriesDataset):
             "sequence": sequence.astype(np.float32),
             "time": time.astype(np.float32),
             "mask": mask.astype(np.int32),
+            "start_ts": start_ts_val,
         }
 
     def get_num_tokens(self):
@@ -298,6 +286,9 @@ class TimeAwareJSONLDataset(TimeSeriesDataset):
             return len(item)
         return 0
 
+    def get_sequence_length_by_idx(self, seq_idx):
+        return self.get_sequence_length(seq_idx)
+
     def get_time_normalizer(self):
         return self.time_normalizer
     
@@ -309,7 +300,6 @@ class TimeAwareEvalDataset(Dataset):
         self.window_length = context_length + prediction_length
         self.normalize = normalize
 
-        # Precompute all valid windows
         self.valid_windows = []
         for seq_idx in range(len(dataset)):
             seq_len = dataset.get_sequence_length(seq_idx)
@@ -325,22 +315,18 @@ class TimeAwareEvalDataset(Dataset):
         end = start + self.window_length
         item = self.source_dataset[seq_idx]
 
-        # Retrieve full window data
         full_sequence = item['sequence'][start:end]
         full_mask = item['mask'][start:end]
         full_time = item['time'][start:end] if item['time'] is not None else None
 
-        # Split into context and prediction parts
         context_seq = full_sequence[:self.context_length]
         context_mask = full_mask[:self.context_length]
         pred_seq = full_sequence[self.context_length:]
         pred_mask = full_mask[self.context_length:]
 
-        # Keep only valid (observed) values
         inputs = self._get_valid_values(context_seq, context_mask, 'inputs')
         labels = self._get_valid_values(pred_seq, pred_mask, 'labels')
 
-        # Process time information
         if full_time is not None:
             context_time = full_time[:self.context_length]
             pred_time = full_time[self.context_length:]
@@ -353,7 +339,6 @@ class TimeAwareEvalDataset(Dataset):
         return {
             'inputs': inputs,
             'labels': labels,
-            # Keep original mask information for further processing
             'input_mask': context_mask,
             'label_mask': pred_mask
         }
