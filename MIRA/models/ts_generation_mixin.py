@@ -11,12 +11,10 @@ from transformers.generation import validate_stopping_criteria, EosTokenCriteria
 from transformers.generation.utils import GenerateNonBeamOutput, GenerateEncoderDecoderOutput, GenerateDecoderOnlyOutput
 from transformers.utils import ModelOutput
 
+from .utils_time_normalization import compute_time_norm_stats
+
 
 class MIRAGenerationMixin(GenerationMixin):
-    """
-    Please note that the current version does not support inference with key-value caching.
-    The following code will update soon.
-    """
 
     def _greedy_search(
             self,
@@ -40,14 +38,12 @@ class MIRAGenerationMixin(GenerationMixin):
         
         if len(input_ids.shape) == 2:
             batch_size, cur_len = input_ids.shape
-            # 如果是 2D，添加 input_size 维度
             input_ids = input_ids.unsqueeze(-1) 
         elif len(input_ids.shape) == 3:
             batch_size, cur_len, _ = input_ids.shape
         else:
             raise ValueError(f'Input shape must be [batch_size, seq_len] or [batch_size, seq_len, input_size], got {input_ids.shape}')
         
-        # init values
         logits_processor = logits_processor if logits_processor is not None else LogitsProcessorList()
         stopping_criteria = stopping_criteria if stopping_criteria is not None else StoppingCriteriaList()
         
@@ -88,21 +84,18 @@ class MIRAGenerationMixin(GenerationMixin):
             else self.generation_config.return_dict_in_generate
         )
 
-        # init attention / hidden states / scores tuples
         raw_logits = () if (return_dict_in_generate and output_logits) else None
         scores = () if (return_dict_in_generate and output_scores) else None
         decoder_attentions = () if (return_dict_in_generate and output_attentions) else None
         cross_attentions = () if (return_dict_in_generate and output_attentions) else None
         decoder_hidden_states = () if (return_dict_in_generate and output_hidden_states) else None
 
-        # if model is an encoder-decoder, retrieve encoder attention weights and hidden states
         if return_dict_in_generate and self.config.is_encoder_decoder:
             encoder_attentions = model_kwargs["encoder_outputs"].get("attentions") if output_attentions else None
             encoder_hidden_states = (
                 model_kwargs["encoder_outputs"].get("hidden_states") if output_hidden_states else None
             )
 
-        # keep track of which sequences are already finished
         if "inputs_embeds" in model_kwargs:
             cur_len = model_kwargs["inputs_embeds"].shape[1]
         
@@ -111,29 +104,96 @@ class MIRAGenerationMixin(GenerationMixin):
         model_kwargs["cache_position"] = torch.arange(cur_len, device=input_ids.device)
 
         max_length = stopping_criteria.max_length
-        
+
         if "time_values" not in model_kwargs or model_kwargs["time_values"] is None:
-            # 创建默认时间序列 [0, 1, 2, ..., cur_len-1]
             model_kwargs["time_values"] = torch.arange(
                 cur_len, dtype=torch.float32, device=input_ids.device
-            ).unsqueeze(0).expand(batch_size, -1)
+            ).unsqueeze(0).expand(batch_size, -1).clone()
             warnings.warn("time_values not provided, using default sequential time [0, 1, 2, ...]")
-        
-        if model_kwargs["time_values"].shape[1] > 1:
-            time_diffs = model_kwargs["time_values"][:, 1:] - model_kwargs["time_values"][:, :-1]
-            self._internal_time_step = time_diffs.mean(dim=1, keepdim=True)  # [B, 1]
         else:
-            self._internal_time_step = torch.ones(batch_size, 1, device=input_ids.device)
-        
-        self._last_time_values = model_kwargs["time_values"][:, -1:].clone()
+            tv = model_kwargs["time_values"].to(device=input_ids.device)
+            if tv.dim() == 1:
+                tv = tv.unsqueeze(0).expand(batch_size, -1)
+            elif tv.shape[0] == 1 and batch_size > 1:
+                tv = tv.expand(batch_size, -1)
+            model_kwargs["time_values"] = tv
+
+        attn_mask = model_kwargs.get("attention_mask", None)
+        if attn_mask is not None:
+            attn_mask = attn_mask.to(device=input_ids.device)
+            model_kwargs["attention_mask"] = attn_mask
+
+        time_scale_method = getattr(self.config, "time_scale_method", "span")
+        t_min, unit_step = compute_time_norm_stats(
+            model_kwargs["time_values"],
+            attention_mask=attn_mask,
+            scale_method=time_scale_method,
+        )
+        if model_kwargs.get("time_norm_stats") is None and model_kwargs.get("normalize_time", True):
+            model_kwargs["time_norm_stats"] = (t_min, unit_step)
+
+        provided_step = model_kwargs.pop("time_step", None)
+        if provided_step is not None:
+            if not isinstance(provided_step, torch.Tensor):
+                provided_step = torch.full(
+                    (batch_size, 1),
+                    float(provided_step),
+                    device=input_ids.device,
+                    dtype=model_kwargs["time_values"].dtype,
+                )
+            else:
+                provided_step = provided_step.to(
+                    device=input_ids.device,
+                    dtype=model_kwargs["time_values"].dtype,
+                )
+                if provided_step.dim() == 0:
+                    provided_step = provided_step.view(1, 1).expand(batch_size, 1)
+                elif provided_step.dim() == 1:
+                    provided_step = provided_step.unsqueeze(1)
+                if provided_step.shape[0] == 1 and batch_size > 1:
+                    provided_step = provided_step.expand(batch_size, 1)
+            self._internal_time_step = provided_step
+        else:
+            self._internal_time_step = unit_step.to(
+                device=input_ids.device,
+                dtype=model_kwargs["time_values"].dtype,
+            )
+
+        future_time_values = model_kwargs.pop("future_time_values", None)
+        if future_time_values is not None:
+            future_time_values = future_time_values.to(
+                device=input_ids.device,
+                dtype=model_kwargs["time_values"].dtype,
+            )
+            if future_time_values.dim() == 1:
+                future_time_values = future_time_values.unsqueeze(0).expand(batch_size, -1)
+            elif future_time_values.shape[0] == 1 and batch_size > 1:
+                future_time_values = future_time_values.expand(batch_size, -1)
+
+        if (
+            attn_mask is not None
+            and attn_mask.dim() == 2
+            and attn_mask.shape[1] == model_kwargs["time_values"].shape[1]
+        ):
+            pos_idx = torch.arange(cur_len, device=input_ids.device).unsqueeze(0).expand(batch_size, -1)
+            masked_pos = torch.where(attn_mask > 0, pos_idx, torch.zeros_like(pos_idx))
+            last_valid_idx = masked_pos.max(dim=1).values
+            batch_indices = torch.arange(batch_size, device=input_ids.device)
+            self._last_time_values = model_kwargs["time_values"][batch_indices, last_valid_idx].unsqueeze(1).clone()
+        else:
+            self._last_time_values = model_kwargs["time_values"][:, -1:].clone()
+
+        gen_step = 0
+        if future_time_values is not None and future_time_values.shape[1] > 0:
+            model_kwargs["next_target_time_values"] = future_time_values[:, 0:1]
+        elif model_kwargs.get("next_target_time_values") is None:
+            model_kwargs["next_target_time_values"] = self._last_time_values + self._internal_time_step
         
         while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
-            # prepare model inputs
             model_inputs = self.prepare_inputs_for_generation(input_ids, **model_kwargs)
 
             input_length = input_ids.shape[1]
 
-            # forward pass to get next token
             outputs = self(
                 **model_inputs,
                 return_dict=True,
@@ -143,14 +203,12 @@ class MIRAGenerationMixin(GenerationMixin):
             )
 
             if synced_gpus and this_peer_finished:
-                continue  # don't waste resources running the code we don't need
+                continue
 
             next_token_logits = outputs.logits[:, -1, :]
 
-            # pre-process distribution
             next_tokens_scores = logits_processor(input_ids, next_token_logits)
 
-            # Store scores, attentions and hidden_states when required
             if return_dict_in_generate:
                 if output_scores:
                     scores += (next_tokens_scores,)
@@ -170,30 +228,31 @@ class MIRAGenerationMixin(GenerationMixin):
                         else (outputs.hidden_states,)
                     )
 
-            # argmax (time-series uses the prediction directly)
             next_tokens = next_tokens_scores
 
-            # finished sentences should have their next token be a padding token
             if eos_token_id is not None:
                 if pad_token_id is None:
                     raise ValueError("If `eos_token_id` is defined, make sure that `pad_token_id` is defined.")
-                next_tokens = next_tokens * unfinished_sequences + pad_token_id * (1 - unfinished_sequences)
+                mask = unfinished_sequences.unsqueeze(-1) if next_tokens.dim() == 2 else unfinished_sequences
+                next_tokens = next_tokens * mask + pad_token_id * (1 - mask)
 
-            # update generated ids, model inputs, and length for next step
             next_tokens = next_tokens.reshape(batch_size, -1, self.config.input_size)
             horizon_length = next_tokens.shape[1]
 
             input_ids = torch.cat([input_ids, next_tokens], dim=-2)
-            
+
             if streamer is not None:
                 streamer.put(next_tokens.cpu())
-            
+
             model_kwargs = self._update_model_kwargs_for_generation(
                 outputs,
                 model_kwargs,
                 horizon_length=horizon_length,
                 is_encoder_decoder=self.config.is_encoder_decoder,
+                future_time_values=future_time_values,
+                gen_step=gen_step,
             )
+            gen_step += horizon_length
 
             unfinished_sequences = unfinished_sequences & ~stopping_criteria(input_ids[..., 0], scores)
             this_peer_finished = unfinished_sequences.max() == 0
@@ -238,31 +297,30 @@ class MIRAGenerationMixin(GenerationMixin):
             horizon_length: int = 1,
             is_encoder_decoder: bool = False,
             standardize_cache_format: bool = False,
+            future_time_values: Optional[torch.Tensor] = None,
+            gen_step: int = 0,
     ) -> Dict[str, Any]:
         model_kwargs["past_key_values"] = self._extract_past_from_model_output(
             outputs, standardize_cache_format=standardize_cache_format
         )
-        
+
         if getattr(outputs, "state", None) is not None:
             model_kwargs["state"] = outputs.state
 
-        # update token_type_ids with last value
         if "token_type_ids" in model_kwargs:
             token_type_ids = model_kwargs["token_type_ids"]
             model_kwargs["token_type_ids"] = torch.cat(
-                [token_type_ids, token_type_ids[:, -1].unsqueeze(-1)], dim=-1
+                [token_type_ids, token_type_ids[:, -1:].expand(-1, horizon_length)], dim=-1
             )
 
         if not is_encoder_decoder:
-            # update attention mask
-            if "attention_mask" in model_kwargs:
+            if "attention_mask" in model_kwargs and model_kwargs["attention_mask"] is not None:
                 attention_mask = model_kwargs["attention_mask"]
                 model_kwargs["attention_mask"] = torch.cat(
                     [attention_mask, attention_mask.new_ones((attention_mask.shape[0], horizon_length))], dim=-1
                 )
         else:
-            # update decoder attention mask
-            if "decoder_attention_mask" in model_kwargs:
+            if "decoder_attention_mask" in model_kwargs and model_kwargs["decoder_attention_mask"] is not None:
                 decoder_attention_mask = model_kwargs["decoder_attention_mask"]
                 model_kwargs["decoder_attention_mask"] = torch.cat(
                     [decoder_attention_mask, decoder_attention_mask.new_ones((decoder_attention_mask.shape[0], horizon_length))],
@@ -271,43 +329,62 @@ class MIRAGenerationMixin(GenerationMixin):
 
         if "time_values" in model_kwargs and model_kwargs["time_values"] is not None:
             current_time_values = model_kwargs["time_values"]
-            
-            if hasattr(self, '_internal_time_step'):
-                time_step = self._internal_time_step
-            else:
-                if current_time_values.shape[1] > 1:
-                    time_diffs = current_time_values[:, 1:] - current_time_values[:, :-1]
-                    time_step = time_diffs.mean(dim=1, keepdim=True)
-                else:
-                    time_step = torch.ones(
-                        current_time_values.shape[0], 1, 
-                        device=current_time_values.device
-                    )
-            
-            last_time = current_time_values[:, -1:]  # [B, 1]
-            new_times = []
-            for i in range(1, horizon_length + 1):
-                new_times.append(last_time + time_step * i)
-            
-            if new_times:
-                new_time_values = torch.cat(new_times, dim=1)  # [B, horizon_length]
-                model_kwargs["time_values"] = torch.cat(
-                    [current_time_values, new_time_values], dim=1
-                )
-            
-            self._last_time_values = model_kwargs["time_values"][:, -1:].clone()
 
-        if "time_values" in model_kwargs and model_kwargs["time_values"] is not None:
-            last_time = model_kwargs["time_values"][:, -1:]  # [B, 1]
-            
-            if hasattr(self, '_internal_time_step'):
-                time_step = self._internal_time_step
+            if hasattr(self, "_internal_time_step") and self._internal_time_step is not None:
+                time_step = self._internal_time_step.to(
+                    device=current_time_values.device,
+                    dtype=current_time_values.dtype,
+                )
             else:
-                time_step = torch.ones_like(last_time)
-            
-            model_kwargs["next_target_time_values"] = last_time + time_step
-        
+                _, time_step = compute_time_norm_stats(
+                    current_time_values,
+                    attention_mask=model_kwargs.get("attention_mask"),
+                    scale_method=getattr(self.config, "time_scale_method", "span"),
+                )
+                time_step = time_step.to(
+                    device=current_time_values.device,
+                    dtype=current_time_values.dtype,
+                )
+
+            if (
+                future_time_values is not None
+                and gen_step + horizon_length <= future_time_values.shape[1]
+            ):
+                new_time_values = future_time_values[:, gen_step : gen_step + horizon_length]
+            elif (
+                horizon_length == 1
+                and model_kwargs.get("next_target_time_values") is not None
+            ):
+                nt = model_kwargs["next_target_time_values"].to(
+                    device=current_time_values.device,
+                    dtype=current_time_values.dtype,
+                )
+                new_time_values = nt.unsqueeze(1) if nt.dim() == 1 else nt[:, -1:]
+            else:
+                last_time = getattr(self, "_last_time_values", current_time_values[:, -1:]).to(
+                    device=current_time_values.device,
+                    dtype=current_time_values.dtype,
+                )
+                new_time_values = torch.cat(
+                    [last_time + time_step * i for i in range(1, horizon_length + 1)],
+                    dim=1,
+                )
+
+            model_kwargs["time_values"] = torch.cat([current_time_values, new_time_values], dim=1)
+            self._last_time_values = new_time_values[:, -1:].clone()
+
+            next_gen_step = gen_step + horizon_length
+            if (
+                future_time_values is not None
+                and next_gen_step < future_time_values.shape[1]
+            ):
+                model_kwargs["next_target_time_values"] = future_time_values[:, next_gen_step : next_gen_step + 1]
+            else:
+                model_kwargs["next_target_time_values"] = self._last_time_values + time_step
+
         if "cache_position" in model_kwargs and model_kwargs["cache_position"] is not None:
-            model_kwargs["cache_position"] = model_kwargs["cache_position"][-1:] + horizon_length
+            last_pos = model_kwargs["cache_position"][-1:]
+            offsets = torch.arange(1, horizon_length + 1, device=last_pos.device, dtype=last_pos.dtype)
+            model_kwargs["cache_position"] = last_pos + offsets
 
         return model_kwargs

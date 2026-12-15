@@ -1,10 +1,6 @@
 #!/usr/bin/env python
 # -*- coding:utf-8 _*-
 
-'''
-Part of code from time_moe.datasets.time_moe_dataset
-https://github.com/Time-MoE
-'''
 
 import os
 import numpy as np
@@ -12,7 +8,7 @@ import numpy as np
 from .ts_dataset import TimeSeriesDataset
 from .general_dataset import GeneralDataset
 from .binary_dataset import BinaryDataset
-from mira.datasets.timeawared_dataset import TimeAwareJSONLDataset
+from .timeawared_dataset import TimeAwareJSONLDataset
 
 
 class MIRADataset(TimeSeriesDataset):
@@ -39,16 +35,14 @@ class MIRADataset(TimeSeriesDataset):
             ds = BinaryDataset(self.data_folder)
             if len(ds) > 0:
                 self.datasets.append(ds)
-        elif GeneralDataset.is_valid_path(self.data_folder):         
+        elif GeneralDataset.is_valid_path(self.data_folder):
             if self.data_folder.endswith('.jsonl'):
-                print("now is time awared dataset")
-                ds = TimeAwareJSONLDataset(self.data_folder, auto_quantize=True)  
+                ds = TimeAwareJSONLDataset(self.data_folder, auto_quantize=True, data_normalizer=None)
             else:
                 ds = GeneralDataset(self.data_folder)
             if len(ds) > 0:
                 self.datasets.append(ds)
         else:
-            # walk through the data_folder
             for root, dirs, files in os.walk(self.data_folder):
                 for file in files:
                     fn_path = os.path.join(root, file)
@@ -83,16 +77,18 @@ class MIRADataset(TimeSeriesDataset):
         dataset_offset = seq_idx - self.cumsum_lengths[dataset_idx]
         seq = self.datasets[dataset_idx][dataset_offset]
 
-        if self.normalization_method is not None:
-            seq = self.normalization_method(seq)
-        
-        if isinstance(seq, dict):  
-            return seq
-        else:  
+        if isinstance(seq, dict):
+            out = dict(seq)
+            if self.normalization_method is not None and 'sequence' in out:
+                out['sequence'] = self.normalization_method(out['sequence'])
+            return out
+        else:
+            if self.normalization_method is not None:
+                seq = self.normalization_method(seq)
             return {
                 'sequence': seq,
-                'time': np.arange(len(seq)),  
-                'mask': np.ones(len(seq))    
+                'time': np.arange(len(seq), dtype=np.float32),
+                'mask': np.ones(len(seq), dtype=np.int32),
             }
 
     def get_sequence_length_by_idx(self, seq_idx):
@@ -116,12 +112,10 @@ def zero_scaler(seq):
     if not isinstance(seq, np.ndarray):
         seq = np.array(seq)
     origin_dtype = seq.dtype
-    # std_val = seq.std(dtype=np.float64)
     std_val = seq.std()
     if std_val == 0:
         normed_seq = seq
     else:
-        # mean_val = seq.mean(dtype=np.float64)
         mean_val = seq.mean()
         normed_seq = (seq - mean_val) / std_val
 
@@ -132,7 +126,6 @@ def max_scaler(seq):
     if not isinstance(seq, np.ndarray):
         seq = np.array(seq)
     origin_dtype = seq.dtype
-    # max_val = np.abs(seq).max(dtype=np.float64)
     max_val = np.abs(seq).max()
     if max_val == 0:
         normed_seq = seq

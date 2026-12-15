@@ -1,10 +1,6 @@
 #!/usr/bin/env python
 # -*- coding:utf-8 _*-
 
-'''
-Code from time_moe.models.runner
-https://github.com/Time-MoE
-'''
 
 import numpy as np
 import os
@@ -12,8 +8,8 @@ import pandas as pd
 from torch.utils.data import Dataset
 from sklearn.preprocessing import StandardScaler
 
-from mira.datasets.general_dataset import GeneralDataset
-from mira_moe.utils.log_util import log_in_local_rank_0
+from MIRA.datasets.general_dataset import GeneralDataset
+from MIRA.utils.log_util import log_in_local_rank_0
 
 
 class BenchmarkEvalDataset(Dataset):
@@ -51,15 +47,12 @@ class BenchmarkEvalDataset(Dataset):
         train_data = df_values[border1s[0]:border2s[0]]
         test_data = df_values[border1s[2]:border2s[2]]
 
-        # scaling
         scaler = StandardScaler()
         scaler.fit(train_data)
         scaled_test_data = scaler.transform(test_data)
 
-        # assignment
         self.hf_dataset = scaled_test_data.transpose(1, 0)
         self.num_sequences = len(self.hf_dataset)
-        # 1 for the label
         self.window_length = self.context_length + self.prediction_length
 
         self.sub_seq_indexes = []
@@ -126,12 +119,12 @@ class GeneralEvalDataset(Dataset):
         if self.onfly_norm:
             mean_ = inputs.mean()
             std_ = inputs.std()
-            if std_ == 0:
-                std_ = 1
+            if std_ < 1e-6:
+                std_ = 1.0
             inputs = (inputs - mean_) / std_
             labels = (labels - mean_) / std_
 
         return {
-            'inputs': np.array(window_seq[: self.context_length], dtype=np.float32),
-            'labels': np.array(window_seq[-self.prediction_length:], dtype=np.float32),
+            'inputs': inputs,
+            'labels': labels,
         }
